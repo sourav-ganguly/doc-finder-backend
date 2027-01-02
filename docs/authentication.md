@@ -3,8 +3,8 @@
 ## Contract and boundaries
 
 The FastAPI auth router handles HTTP, SlowAPI limits attempts per client, Pydantic
-validates credentials, and the service owns SQLAlchemy transactions. A separate
-security module handles password hashing and signed access tokens. Only the public
+validates credentials, and the service owns SQLAlchemy transactions. Dedicated
+modules handle password hashing and signed access tokens. Only the public
 user schema and token schema cross the response boundary.
 
 | Request | Successful response | Failures |
@@ -13,7 +13,10 @@ user schema and token schema cross the response boundary.
 | POST /auth/login with JSON email and password, or OAuth2 form username (email) and password | 200 with access_token and token_type bearer | 422 invalid input, 401 incorrect credentials or inactive account |
 | GET /auth/me with Authorization header containing Bearer and the token | 200 with the public user | 401 missing, invalid or expired token, deleted or inactive user |
 
-Both credential endpoints retain the configured auth rate limit (429).
+Both credential endpoints enforce AUTH_RATE_LIMIT (default 10/minute per IP,
+per endpoint, per worker) and return 429 when exceeded. The existing in-memory
+limiter does not share counters across workers. Login returns 415 for unsupported
+content types and 400 for malformed multipart data.
 Validation errors must never echo request bodies or passwords. Authentication
 failures use a generic 401 and a Bearer challenge. Registration discloses a
 conflict so that clients can ask users to sign in or choose another username.
@@ -36,8 +39,9 @@ conflict so that clients can ask users to sign in or choose another username.
    are needed. All writers must follow the same normalization policy.
 4. Store salted Argon2id hashes. Continue verifying existing bcrypt hashes and
    upgrade them after successful login. Run a dummy password check for missing
-   accounts. Perform database and password work in synchronous FastAPI handlers
-   so the event loop remains available.
+   accounts. Legacy bcrypt passwords over 72 UTF-8 bytes require a reset because
+   verifying only a prefix could accept a different password. Run database and
+   password work in synchronous FastAPI handlers to keep the event loop available.
 
 ## Token lifecycle and rollout
 
@@ -50,6 +54,17 @@ from the database. Check active status on each protected request. Existing
 email-subject tokens require a fresh login after deployment. Rotating the key
 invalidates all tokens. Clients should use HTTPS and sign in again on expiry.
 Doctor routes and administrative authorization remain unchanged.
+
+Before deployment, check for conflicting legacy accounts in PostgreSQL. Resolve
+matches with the account owners before enabling sign-in. Do not merge accounts
+automatically.
+
+```sql
+SELECT lower(email), array_agg(id)
+FROM users
+GROUP BY lower(email)
+HAVING count(*) > 1;
+```
 
 ## Verification plan
 
