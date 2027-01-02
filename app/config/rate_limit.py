@@ -1,7 +1,11 @@
 import os
 
+from dotenv import load_dotenv
 from slowapi import Limiter
 from slowapi.util import get_remote_address
+
+# Routers register limits at import time, before app.main loads the environment.
+load_dotenv()
 
 # Default rate limits
 DEFAULT_RATE_LIMIT = os.getenv("DEFAULT_RATE_LIMIT", "20/minute")

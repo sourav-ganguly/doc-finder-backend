@@ -1,89 +1,55 @@
-import os
-from datetime import datetime, timedelta
-from typing import Optional
+import sqlite3
 
-from dotenv import load_dotenv
 from fastapi import HTTPException
-from jose import jwt
-from passlib.context import CryptContext
+from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from . import models, schemas
-
-load_dotenv()
-
-# Security settings
-SECRET_KEY = os.getenv("SECRET_KEY", "your-secret-key")
-ALGORITHM = os.getenv("ALGORITHM", "HS256")
-ACCESS_TOKEN_EXPIRE_MINUTES = int(os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", "30"))
-
-# Password hashing
-pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+from .passwords import hash_password, verify_password
 
 
-def verify_password(plain_password, hashed_password):
-    """Verify that the password matches the hash."""
-    return pwd_context.verify(plain_password, hashed_password)
-
-
-def get_password_hash(password):
-    """Hash the password."""
-    return pwd_context.hash(password)
-
-
-def get_user_by_email(db: Session, email: str):
-    """Retrieve a user by email."""
-    return db.query(models.User).filter(models.User.email == email).first()
-
-
-def get_user_by_username(db: Session, username: str):
-    """Retrieve a user by username."""
-    return db.query(models.User).filter(models.User.username == username).first()
-
-
-def create_user(db: Session, user: schemas.UserCreate):
-    """Create a new user."""
-    try:
-        # Check if user with same email already exists
-        if get_user_by_email(db, user.email):
-            raise HTTPException(status_code=400, detail="Email already registered")
-
-        # Check if user with same username already exists
-        if get_user_by_username(db, user.username):
-            raise HTTPException(status_code=400, detail="Username already taken")
-
-        # Create new user
-        hashed_password = get_password_hash(user.password)
-        db_user = models.User(
-            email=user.email, username=user.username, hashed_password=hashed_password
+def create_user(db: Session, user: schemas.UserCreate) -> models.User:
+    """Store canonical email addresses so the unique index also covers races."""
+    conflict = HTTPException(status_code=409, detail="Email or username already taken")
+    existing = select(models.User.id).where(
+        or_(
+            func.lower(models.User.email) == user.email,
+            models.User.username == user.username,
         )
-        db.add(db_user)
+    )
+    if db.scalar(existing) is not None:
+        raise conflict
+
+    account = models.User(
+        email=user.email,
+        username=user.username,
+        hashed_password=hash_password(user.password),
+    )
+    db.add(account)
+    try:
         db.commit()
-        db.refresh(db_user)
-        return db_user
     except IntegrityError as exc:
         db.rollback()
-        raise HTTPException(status_code=400, detail="User already exists") from exc
+        if getattr(exc.orig, "pgcode", None) == "23505" or (
+            isinstance(exc.orig, sqlite3.IntegrityError)
+            and "UNIQUE constraint failed" in str(exc.orig)
+        ):
+            raise conflict from exc
+        raise
+    db.refresh(account)
+    return account
 
 
-def authenticate_user(db: Session, email: str, password: str):
-    """Authenticate a user by email and password."""
-    user = get_user_by_email(db, email)
-    if not user:
-        return False
-    if not verify_password(password, user.hashed_password):
-        return False
+def authenticate_user(db: Session, email: str, password: str) -> models.User | None:
+    """Authenticate a normalized address, rejecting ambiguous legacy matches."""
+    query = select(models.User).where(func.lower(models.User.email) == email).limit(2)
+    matches = db.scalars(query).all()
+    user = matches[0] if len(matches) == 1 else None
+    valid, upgraded = verify_password(password, user.hashed_password if user else None)
+    if not valid or not user or not user.is_active:
+        return None
+    if upgraded:
+        user.hashed_password = upgraded
+        db.commit()
     return user
-
-
-def create_access_token(data: dict, expires_delta: Optional[timedelta] = None):
-    """Generate a JWT token."""
-    to_encode = data.copy()
-    if expires_delta:
-        expire = datetime.utcnow() + expires_delta
-    else:
-        expire = datetime.utcnow() + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
-    to_encode.update({"exp": expire})
-    encoded_jwt = jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
-    return encoded_jwt

@@ -40,7 +40,8 @@ def rate_limit(limit_string=None):
 
 
 def auth_rate_limit():
-    return rate_limit(AUTH_RATE_LIMIT)
+    # SlowAPI already wraps sync and async handlers. Register the limit once.
+    return limiter.limit(AUTH_RATE_LIMIT)
 
 
 def ai_rate_limit():

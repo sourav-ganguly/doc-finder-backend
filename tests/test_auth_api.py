@@ -1,22 +1,22 @@
-import os
 from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
 import bcrypt
+import jwt
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
-os.environ.setdefault("DATABASE_URL", "sqlite://")
-
+from app.api.auth import schemas, service
 from app.api.auth.models import User
 from app.database import Base, get_db
 
 with patch.object(Base.metadata, "create_all"):
     from app.main import app
 
-KEY = "test-only-signing-key-with-at-least-32-bytes"
+KEY = "test-only-signing-key-with-at-least-48-bytes-of-data"
 EMAIL = "ada+work@example.com"
 PASSWORD = " a long 🔑 passphrase "
 ACCOUNT = {"email": EMAIL, "username": "Ada", "password": PASSWORD}
@@ -92,7 +92,6 @@ def test_register_login_and_profile(client, sessions, use_form):
     assert set(login.json()) == {"access_token", "token_type"}
     assert login.json()["token_type"] == "bearer"
     token = login.json()["access_token"]
-    import jwt
 
     claims = jwt.decode(token, KEY, algorithms=["HS256"])
     assert claims["sub"] == str(profile["id"])
@@ -175,8 +174,6 @@ def test_legacy_account_upgrade_and_ambiguous_addresses(client, sessions):
 
 
 def test_profile_requires_valid_signature_subject_and_expiration(client):
-    import jwt
-
     assert client.post("/auth/register", json=ACCOUNT).status_code == 201
     future = datetime.now(timezone.utc) + timedelta(minutes=5)
     valid = {"sub": "1", "exp": future}
@@ -207,6 +204,15 @@ def test_token_operations_fail_closed_without_secret(client, monkeypatch, key):
     assert client.get("/auth/me", headers=bearer(token)).status_code == 503
 
 
+def test_registration_is_rate_limited(client):
+    with patch(
+        "app.api.auth.router.service.create_user", side_effect=HTTPException(409)
+    ):
+        for _ in range(10):
+            assert client.post("/auth/register", json=ACCOUNT).status_code == 409
+        assert client.post("/auth/register", json=ACCOUNT).status_code == 429
+
+
 def test_login_is_rate_limited(client):
     with patch("app.api.auth.router.service.authenticate_user", return_value=None):
         for _ in range(10):
@@ -221,10 +227,6 @@ def test_openapi_documents_both_login_formats(client):
 
 
 def test_conflicting_insert_rolls_back_session(sessions):
-    from fastapi import HTTPException
-
-    from app.api.auth import schemas, service
-
     with sessions() as db:
         # Insert a competing row after the availability check, before commit.
         def competing_insert(obj):
@@ -247,3 +249,19 @@ def test_invalid_token_lifetime_fails_closed(client, monkeypatch, minutes):
     assert client.post("/auth/register", json=ACCOUNT).status_code == 201
     monkeypatch.setenv("ACCESS_TOKEN_EXPIRE_MINUTES", minutes)
     assert client.post("/auth/login", json=LOGIN).status_code == 503
+
+
+def test_login_rejects_unsupported_grant_and_content_type(client):
+    form = {"username": EMAIL, "password": PASSWORD, "grant_type": "client_credentials"}
+    assert client.post("/auth/login", data=form).status_code == 422
+    assert client.post("/auth/login", content="unsupported").status_code == 415
+
+
+def test_malformed_multipart_returns_client_error(client):
+    response = client.post(
+        "/auth/login",
+        content="passphrase",
+        headers={"content-type": "multipart/form-data; boundary=example"},
+    )
+    assert response.status_code == 400
+    assert "passphrase" not in response.text
