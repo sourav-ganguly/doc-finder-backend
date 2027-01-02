@@ -58,10 +58,12 @@ class TestNonAdminEndpoints(unittest.TestCase):
             ),
             patch(
                 "app.api.auth.router.service.authenticate_user",
-                return_value=type("AuthUser", (), {"email": "user@example.com"})(),
+                return_value=type(
+                    "AuthUser", (), {"id": 1, "email": "user@example.com"}
+                )(),
             ),
             patch(
-                "app.api.auth.router.service.create_access_token",
+                "app.api.auth.router.create_access_token",
                 return_value="test-access-token",
             ),
         ]
@@ -93,7 +95,7 @@ class TestNonAdminEndpoints(unittest.TestCase):
         payload = {
             "email": "user@example.com",
             "username": "user1",
-            "password": "secret123",
+            "password": "a longer test password",
         }
         response = self.client.post("/auth/register", json=payload)
         self.assertEqual(response.status_code, 201)
@@ -101,7 +103,7 @@ class TestNonAdminEndpoints(unittest.TestCase):
     def test_auth_login(self):
         response = self.client.post(
             "/auth/login",
-            data={"username": "user@example.com", "password": "secret123"},
+            data={"username": "user@example.com", "password": "a longer test password"},
         )
         self.assertEqual(response.status_code, 200)
 
